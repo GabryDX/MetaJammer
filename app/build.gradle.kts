@@ -10,7 +10,11 @@ plugins {
 
 android {
     namespace = "com.heronikostudios.metajammer"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     androidResources {
         @Suppress("UnstableApiUsage")
