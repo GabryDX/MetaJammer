@@ -4,7 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
+import androidx.work.Data
+import androidx.work.OneTimeWorkRequest
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.heronikostudios.metajammer.util.SanitizationUtils
+import com.heronikostudios.metajammer.worker.MetadataProcessingWorker
+import kotlinx.coroutines.flow.flowOf
+import java.util.UUID
 import com.heronikostudios.metajammer.data.FileRepository
 import com.heronikostudios.metajammer.data.MetadataRepository
 import com.heronikostudios.metajammer.data.SettingsRepository
@@ -218,6 +225,127 @@ class QuickScrubHandlerTest {
         val make = poisonedExif.getAttribute(ExifInterface.TAG_MAKE)
         assertNotNull("Poisoned Make must be present", make)
         assertNotEquals("Real original make must not match poisoned make", "QuickScrubMake", make)
+    }
+
+    @Test
+    fun testExecuteQuickScrubWithSixFilesEnqueuesAndSharesProcessedFiles() = runTest {
+        val selectedFiles = (1..6).map {
+            val file = createTestImage()
+            SelectedFile(uri = file.toUri(), displayName = file.name, mimeType = "image/jpeg")
+        }
+
+        // Simulate worker output prepared in cacheDir/shared/outgoing_*
+        val sharedDir = SanitizationUtils.prepareOutgoingShareDir(context.cacheDir)
+        selectedFiles.forEach { sf ->
+            File(sharedDir, sf.displayName).writeBytes(byteArrayOf(1, 2, 3))
+        }
+
+        var enqueuedRequest: OneTimeWorkRequest? = null
+        val handlerWithFakeWork = QuickScrubHandler(
+            metadataRepository = metadataRepository,
+            processFileUseCase = processFileUseCase,
+            saveFileUseCase = saveFileUseCase,
+            settingsRepository = settingsRepository,
+            fileRepository = fileRepository,
+            workManager = workManager,
+            cacheDir = context.cacheDir,
+            workEnqueuer = { enqueuedRequest = it },
+            workInfoFlowProvider = { id ->
+                flowOf(
+                    WorkInfo(
+                        id = id,
+                        state = WorkInfo.State.RUNNING,
+                        tags = emptySet(),
+                        progress = Data.Builder().putInt("progress", 50).build()
+                    ),
+                    WorkInfo(
+                        id = id,
+                        state = WorkInfo.State.SUCCEEDED,
+                        tags = emptySet(),
+                        outputData = Data.Builder()
+                            .putString(MetadataProcessingWorker.KEY_SHARE_DIR_PATH, sharedDir.absolutePath)
+                            .putString(MetadataProcessingWorker.KEY_SHARE_MIME_TYPE, "image/jpeg")
+                            .build()
+                    )
+                )
+            }
+        )
+
+        var readyFiles: List<File>? = null
+        var readyMime: String? = null
+        val statusMessages = mutableListOf<String>()
+
+        val settings = AppSettings(
+            sharedFilesProcessingMode = ProcessingMode.REMOVE_METADATA,
+            sharedFilesOutputAction = SharedInputOutputAction.SHARE_TO_ANOTHER_APP
+        )
+
+        handlerWithFakeWork.executeQuickScrub(
+            files = selectedFiles,
+            appSettings = settings,
+            onShareFilesReady = { files, mime ->
+                readyFiles = files
+                readyMime = mime
+            },
+            onStatusMessage = { statusMessages.add(it) }
+        )
+
+        assertNotNull("Background WorkRequest must be enqueued for > 5 files", enqueuedRequest)
+        assertEquals(
+            SharedInputOutputAction.SHARE_TO_ANOTHER_APP.name,
+            enqueuedRequest!!.workSpec.input.getString(MetadataProcessingWorker.KEY_OUTPUT_ACTION)
+        )
+        assertNotNull("Prepared share files for 6+ batch should not be null", readyFiles)
+        assertEquals(6, readyFiles!!.size)
+        assertEquals("image/jpeg", readyMime)
+        assertTrue(readyFiles!!.all { it.exists() })
+        assertTrue(statusMessages.any { it.contains("Processing 6 files in background (50%)...") })
+        assertTrue(statusMessages.any { it.contains("Shared files handled automatically") })
+    }
+
+    @Test
+    fun testExecuteQuickScrubWithSixFilesFailsClosedOnInvalidShareDir() = runTest {
+        val selectedFiles = (1..6).map {
+            val file = createTestImage()
+            SelectedFile(uri = file.toUri(), displayName = file.name, mimeType = "image/jpeg")
+        }
+
+        val handlerWithBadDir = QuickScrubHandler(
+            metadataRepository = metadataRepository,
+            processFileUseCase = processFileUseCase,
+            saveFileUseCase = saveFileUseCase,
+            settingsRepository = settingsRepository,
+            fileRepository = fileRepository,
+            workManager = workManager,
+            cacheDir = context.cacheDir,
+            workEnqueuer = { },
+            workInfoFlowProvider = { id ->
+                flowOf(
+                    WorkInfo(
+                        id = id,
+                        state = WorkInfo.State.SUCCEEDED,
+                        tags = emptySet(),
+                        outputData = Data.Builder()
+                            .putString(MetadataProcessingWorker.KEY_SHARE_DIR_PATH, "/data/local/tmp/evil")
+                            .putString(MetadataProcessingWorker.KEY_SHARE_MIME_TYPE, "image/jpeg")
+                            .build()
+                    )
+                )
+            }
+        )
+
+        var shareCalled = false
+        val statusMessages = mutableListOf<String>()
+
+        handlerWithBadDir.executeQuickScrub(
+            files = selectedFiles,
+            appSettings = AppSettings(sharedFilesOutputAction = SharedInputOutputAction.SHARE_TO_ANOTHER_APP),
+            onShareFilesReady = { _, _ -> shareCalled = true },
+            onStatusMessage = { statusMessages.add(it) }
+        )
+
+        assertFalse("onShareFilesReady must not be called for invalid share path", shareCalled)
+        assertTrue(statusMessages.any { it.contains("Automatic handling failed") })
     }
 }
 
