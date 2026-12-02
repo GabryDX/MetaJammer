@@ -1,0 +1,4 @@
+- Fixed Quick Scrub hanging when sharing 6+ files from other apps.
+- Background worker now supports re-sharing and custom-folder output actions.
+- Added thread-safe outgoing share cache preparation and cancellation cleanup.
+- Updated compileSdk (37.2), Gradle wrapper (9.9.2), and core dependencies.
