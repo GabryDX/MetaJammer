@@ -10,7 +10,11 @@ plugins {
 
 android {
     namespace = "com.heronikostudios.metajammer"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     androidResources {
         @Suppress("UnstableApiUsage")
@@ -21,8 +25,8 @@ android {
         applicationId = "com.heronikostudios.metajammer"
         minSdk = 26
         targetSdk = 37
-        versionCode = 13
-        versionName = "0.6.1"
+        versionCode = 14
+        versionName = "0.6.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

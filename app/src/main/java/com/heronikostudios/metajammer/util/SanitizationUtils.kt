@@ -70,4 +70,50 @@ object SanitizationUtils {
         val extension = sanitizeSimple(ext)
         return "$finalBase$extension"
     }
+
+    /**
+     * Purges any stale outgoing share directories under [cacheDir]/shared and creates a fresh one.
+     */
+    fun prepareOutgoingShareDir(cacheDir: File): File {
+        val baseShared = File(cacheDir, "shared")
+        if (baseShared.exists()) {
+            baseShared.listFiles()?.filter { it.isDirectory && it.name.startsWith("outgoing_") }?.forEach {
+                runCatching { it.deleteRecursively() }
+            }
+        }
+        val sharedDir = File(cacheDir, "shared/outgoing_${System.currentTimeMillis()}")
+        if (!sharedDir.exists()) sharedDir.mkdirs()
+        return sharedDir
+    }
+
+    /**
+     * Moves [sourceFile] into [sharedDir] using [desiredName], deduplicating collisions via [usedNames].
+     */
+    fun moveToUniqueShareFile(
+        sourceFile: File,
+        sharedDir: File,
+        desiredName: String,
+        usedNames: MutableSet<String>
+    ): File? {
+        val baseName = if (desiredName.contains(".")) desiredName.substringBeforeLast(".") else desiredName
+        val ext = if (desiredName.contains(".")) ".${desiredName.substringAfterLast(".")}" else ""
+        val uniqueName = synchronized(usedNames) {
+            var candidate = desiredName
+            var suffix = 1
+            while (!usedNames.add(candidate)) {
+                candidate = "${baseName}_$suffix$ext"
+                suffix++
+            }
+            candidate
+        }
+        val sharedFile = File(sharedDir, uniqueName)
+        val success = runCatching {
+            if (!sourceFile.renameTo(sharedFile)) {
+                sourceFile.copyTo(sharedFile, overwrite = true)
+                sourceFile.delete()
+            }
+            true
+        }.getOrDefault(false)
+        return if (success) sharedFile else null
+    }
 }

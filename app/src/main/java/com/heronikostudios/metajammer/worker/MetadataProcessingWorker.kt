@@ -19,6 +19,7 @@ import com.heronikostudios.metajammer.domain.model.FolderStructure
 import com.heronikostudios.metajammer.domain.model.MetadataReplacementPlan
 import com.heronikostudios.metajammer.domain.model.ProcessedFileLog
 import com.heronikostudios.metajammer.domain.model.ProcessingMode
+import com.heronikostudios.metajammer.domain.model.SharedInputOutputAction
 import com.heronikostudios.metajammer.domain.model.ThumbnailHandling
 import com.heronikostudios.metajammer.util.SanitizationUtils
 import kotlinx.serialization.json.Json
@@ -65,6 +66,10 @@ class MetadataProcessingWorker(
         const val KEY_STRIP_PDF_ANNOTATIONS = "strip_pdf_annotations"
         const val KEY_STRIP_PDF_COMMENTS = "strip_pdf_comments"
         const val KEY_PRESERVE_JPEG_JFIF = "preserve_jpeg_jfif"
+        const val KEY_OUTPUT_ACTION = "output_action"
+        const val KEY_SHARED_CUSTOM_PATH = "shared_custom_path"
+        const val KEY_SHARE_DIR_PATH = "share_dir_path"
+        const val KEY_SHARE_MIME_TYPE = "share_mime_type"
 
         @Deprecated("Use specific saving paths", ReplaceWith("KEY_UNIFIED_SAVING_PATH"))
         const val KEY_SAVING_PATH = "saving_path"
@@ -101,6 +106,19 @@ class MetadataProcessingWorker(
         val stripPdfAnnotations = inputData.getBoolean(KEY_STRIP_PDF_ANNOTATIONS, true)
         val stripPdfComments = inputData.getBoolean(KEY_STRIP_PDF_COMMENTS, true)
         val preserveJpegJfif = inputData.getBoolean(KEY_PRESERVE_JPEG_JFIF, true)
+        val outputAction = runCatching {
+            SharedInputOutputAction.valueOf(
+                inputData.getString(KEY_OUTPUT_ACTION) ?: SharedInputOutputAction.SAVE_TO_DEFAULT_FOLDER.name
+            )
+        }.getOrDefault(SharedInputOutputAction.SAVE_TO_DEFAULT_FOLDER)
+        val sharedCustomPath = inputData.getString(KEY_SHARED_CUSTOM_PATH)
+
+        val customTreeUri = if (outputAction == SharedInputOutputAction.SAVE_TO_SHARED_FOLDER) {
+            if (sharedCustomPath.isNullOrBlank()) {
+                return@coroutineScope Result.failure(workDataOf("error" to "No shared-files folder configured"))
+            }
+            sharedCustomPath.toUri()
+        } else null
 
         val mode = ProcessingMode.valueOf(modeString)
         val thumbnailHandling = ThumbnailHandling.valueOf(thumbnailHandlingString)
@@ -134,6 +152,11 @@ class MetadataProcessingWorker(
 
         val processedCount = AtomicInteger(0)
         val savedUris = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val processedMimeTypes = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val sharedDir = if (outputAction == SharedInputOutputAction.SHARE_TO_ANOTHER_APP) {
+            SanitizationUtils.prepareOutgoingShareDir(applicationContext.cacheDir)
+        } else null
+        val usedShareNames = mutableSetOf<String>()
         val semaphore = Semaphore(MAX_CONCURRENT_JOBS)
 
         inputUriStrings.map { uriString ->
@@ -167,51 +190,94 @@ class MetadataProcessingWorker(
                             suffix = defaultSuffix
                         )
 
-                        val (configuredPath, subPath) = if (folderStructure == FolderStructure.UNIFIED) {
-                            val sp = if (useSubfoldersInUnified) {
-                                when {
-                                    selectedFile.mimeType?.startsWith("image/") == true -> "Pictures"
-                                    selectedFile.mimeType?.startsWith("video/") == true -> "Movies"
-                                    selectedFile.mimeType?.startsWith("audio/") == true -> "Music"
-                                    else -> "Documents"
+                        when (outputAction) {
+                            SharedInputOutputAction.SHARE_TO_ANOTHER_APP -> {
+                                val movedFile = SanitizationUtils.moveToUniqueShareFile(
+                                    sourceFile = processedFile,
+                                    sharedDir = sharedDir!!,
+                                    desiredName = displayName,
+                                    usedNames = usedShareNames
+                                )
+                                if (movedFile != null) {
+                                    processedMimeTypes.add(selectedFile.mimeType)
+                                    val currentCount = processedCount.incrementAndGet()
+                                    setProgress(workDataOf("progress" to currentCount * 100 / inputUriStrings.size))
+                                } else {
+                                    runCatching { processedFile.delete() }
                                 }
-                            } else null
-                            unifiedSavingPath to sp
-                        } else {
-                            val path = when {
-                                selectedFile.mimeType?.startsWith("image/") == true -> picturesSavingPath
-                                selectedFile.mimeType?.startsWith("video/") == true -> moviesSavingPath
-                                selectedFile.mimeType?.startsWith("audio/") == true -> musicSavingPath
-                                else -> documentsSavingPath
                             }
-                            path to null
-                        }
 
-                        val savedUri = fileRepository.saveToDefaultFolder(
-                            sourceFile = processedFile,
-                            displayName = displayName,
-                            mimeType = selectedFile.mimeType,
-                            configuredPath = configuredPath,
-                            subPath = subPath
-                        )
-                        
-                        savedUri?.let { uri ->
-                            savedUris.add(uri.toString())
-                            settingsRepository.logProcessedFile(
-                                ProcessedFileLog(
-                                    uri = uri.toString(),
+                            SharedInputOutputAction.SAVE_TO_SHARED_FOLDER -> {
+                                val savedUri = fileRepository.saveToCustomFolder(
+                                    treeUri = customTreeUri!!,
+                                    sourceFile = processedFile,
+                                    displayName = displayName,
+                                    mimeType = selectedFile.mimeType
+                                )
+                                savedUri?.let { saved ->
+                                    savedUris.add(saved.toString())
+                                    settingsRepository.logProcessedFile(
+                                        ProcessedFileLog(
+                                            uri = saved.toString(),
+                                            displayName = displayName,
+                                            mimeType = selectedFile.mimeType,
+                                            timestamp = System.currentTimeMillis(),
+                                            sizeBytes = processedFile.length()
+                                        )
+                                    )
+                                }
+                                runCatching { processedFile.delete() }
+                                val currentCount = processedCount.incrementAndGet()
+                                setProgress(workDataOf("progress" to currentCount * 100 / inputUriStrings.size))
+                            }
+
+                            SharedInputOutputAction.SAVE_TO_DEFAULT_FOLDER -> {
+                                val (configuredPath, subPath) = if (folderStructure == FolderStructure.UNIFIED) {
+                                    val sp = if (useSubfoldersInUnified) {
+                                        when {
+                                            selectedFile.mimeType?.startsWith("image/") == true -> "Pictures"
+                                            selectedFile.mimeType?.startsWith("video/") == true -> "Movies"
+                                            selectedFile.mimeType?.startsWith("audio/") == true -> "Music"
+                                            else -> "Documents"
+                                        }
+                                    } else null
+                                    unifiedSavingPath to sp
+                                } else {
+                                    val path = when {
+                                        selectedFile.mimeType?.startsWith("image/") == true -> picturesSavingPath
+                                        selectedFile.mimeType?.startsWith("video/") == true -> moviesSavingPath
+                                        selectedFile.mimeType?.startsWith("audio/") == true -> musicSavingPath
+                                        else -> documentsSavingPath
+                                    }
+                                    path to null
+                                }
+
+                                val savedUri = fileRepository.saveToDefaultFolder(
+                                    sourceFile = processedFile,
                                     displayName = displayName,
                                     mimeType = selectedFile.mimeType,
-                                    timestamp = System.currentTimeMillis(),
-                                    sizeBytes = processedFile.length()
+                                    configuredPath = configuredPath,
+                                    subPath = subPath
                                 )
-                            )
+
+                                savedUri?.let { saved ->
+                                    savedUris.add(saved.toString())
+                                    settingsRepository.logProcessedFile(
+                                        ProcessedFileLog(
+                                            uri = saved.toString(),
+                                            displayName = displayName,
+                                            mimeType = selectedFile.mimeType,
+                                            timestamp = System.currentTimeMillis(),
+                                            sizeBytes = processedFile.length()
+                                        )
+                                    )
+                                }
+
+                                runCatching { processedFile.delete() }
+                                val currentCount = processedCount.incrementAndGet()
+                                setProgress(workDataOf("progress" to currentCount * 100 / inputUriStrings.size))
+                            }
                         }
-                        
-                        runCatching { processedFile.delete() }
-                        val currentCount = processedCount.incrementAndGet()
-                        
-                        setProgress(workDataOf("progress" to currentCount * 100 / inputUriStrings.size))
                     }.onFailure {
                         Timber.e(it, "Failed to process file: %s", uriString)
                     }
@@ -220,14 +286,26 @@ class MetadataProcessingWorker(
         }.awaitAll()
 
         val totalProcessed = processedCount.get()
-        showCompletionNotification(totalProcessed)
 
         // Cleanup plans file
         plansFilePath?.let { File(it).delete() }
 
         if (totalProcessed == 0 && inputUriStrings.isNotEmpty()) {
+            if (outputAction != SharedInputOutputAction.SHARE_TO_ANOTHER_APP) {
+                showCompletionNotification(0)
+            }
             Result.failure(workDataOf("error" to "Failed to process files"))
+        } else if (outputAction == SharedInputOutputAction.SHARE_TO_ANOTHER_APP) {
+            val firstMime = processedMimeTypes.firstOrNull()
+            val shareMimeType = if (firstMime != null && processedMimeTypes.all { it == firstMime }) firstMime else "*/*"
+            Result.success(
+                workDataOf(
+                    KEY_SHARE_DIR_PATH to sharedDir!!.absolutePath,
+                    KEY_SHARE_MIME_TYPE to shareMimeType
+                )
+            )
         } else {
+            showCompletionNotification(totalProcessed)
             Result.success(workDataOf("saved_uris" to savedUris.toTypedArray()))
         }
     }
